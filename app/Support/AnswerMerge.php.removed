@@ -1,0 +1,123 @@
+<?php
+
+namespace App\Support;
+
+use App\Models\Document;
+use App\Models\Question;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * ملفات كتير فيها الأسئلة مرتين: مرة أسئلة بس، ومرة تانية بالإجابات (نموذج إجابة في آخر الملف).
+ * هنا بندمج النسختين: السؤال الأول (اللي في الأسئلة) ياخد إجابة توأمه، والتوأم المكرر يتشال
+ * — إلا لو كان مستخدم في امتحان، ساعتها بيفضل زي ما هو.
+ */
+class AnswerMerge
+{
+    /** مفتاح المقارنة: النص من غير فراغات/نقط/ترقيم/مسافات */
+    public static function key(?string $text): string
+    {
+        $t = mb_strtolower(RichText::plain((string) $text));
+        // رقم السؤال في الأول: "3) " أو "3- " أو "3. " (بمسافة بعدها عشان 0.2 ما تتلخبطش)
+        $t = preg_replace('/^\s*(\(?\d+\s*[\)\-:]|\d+\.\s|[a-zأ-ي]\s*\))\s*/u', '', $t);
+
+        return preg_replace('/[\s_\.…:;,،؛?؟!\-–—−‐()\[\]"\'`]+/u', '', $t);
+    }
+
+    /** مفتاح آخر سطر بس (لو في سطر تعليمات زي "Complete the following." قبله) */
+    public static function lastLineKey(?string $text): ?string
+    {
+        $lines = array_values(array_filter(array_map('trim', explode("\n", RichText::plain((string) $text)))));
+
+        return count($lines) >= 2 ? self::key(end($lines)) : null;
+    }
+
+    /** نفس السؤال؟ مطابق، أو واحد جوه التاني (سطر تعليمات زيادة)، أو متشابهين جداً */
+    public static function same(string $a, string $b): bool
+    {
+        if ($a === $b) {
+            return true;
+        }
+        // الأرقام لازم تكون هي هي بالظبط (89.2 × 10 غير 192 × 0.01 حتى لو الكلام شبه بعض)
+        $digits = fn ($s) => preg_replace('/\D+/u', '', $s);
+        if ($digits($a) !== $digits($b)) {
+            return false;
+        }
+        $short = mb_strlen($a) <= mb_strlen($b) ? $a : $b;
+        $long = $short === $a ? $b : $a;
+        if (mb_strlen($short) >= 10 && str_contains($long, $short) && mb_strlen($short) / max(1, mb_strlen($long)) >= 0.5) {
+            return true;
+        }
+        if (min(strlen($a), strlen($b)) < 12) {
+            return false;
+        }
+        similar_text($a, $b, $percent);
+
+        return $percent >= 90;
+    }
+
+    /** @return array{answered: int, removed: int, kept: int} */
+    public static function forDocument(Document $document, bool $removeDuplicates = true): array
+    {
+        $stats = ['answered' => 0, 'removed' => 0, 'kept' => 0];
+        $questions = Question::where('document_id', $document->id)->orderBy('page')->orderBy('id')->get();
+        $inExams = DB::table('exam_question')->whereIn('question_id', $questions->pluck('id'))->pluck('question_id')->flip();
+
+        $candidates = $questions->filter(fn ($q) => filled(trim((string) $q->answer)))
+            ->map(fn ($q) => ['q' => $q, 'key' => self::key($q->text), 'last' => self::lastLineKey($q->text), 'used' => false])->values()->all();
+        $answeredBefore = $questions->filter(fn ($q) => filled(trim((string) $q->answer)))->pluck('id')->flip();
+
+        foreach ($questions as $q) {
+            if (isset($answeredBefore[$q->id])) {
+                continue;
+            }
+            $k = self::key($q->text);
+            $last = self::lastLineKey($q->text);
+            if (mb_strlen($k) < 3) {
+                continue;
+            }
+            // الاختيارات نفس العدد، أو نسخة منهم من غير اختيارات (ساعات نموذج الإجابة بيكتب الإجابة بس)
+            $fits = function ($c) use ($q) {
+                $a = count((array) $c['q']->options);
+                $b = count((array) $q->options);
+
+                return ! $c['used'] && $c['q']->id !== $q->id && ($a === $b || $a === 0 || $b === 0);
+            };
+
+            // الأول المطابق بالظبط، وبعدين بآخر سطر، وبعدين التقريبي — وناخد أول واحد في ترتيب الملف
+            $rules = [
+                fn ($c) => $c['key'] === $k,
+                fn ($c) => ($last !== null && mb_strlen($last) >= 3 && ($c['key'] === $last || $c['last'] === $last))
+                    || ($c['last'] !== null && mb_strlen($c['last']) >= 3 && $c['last'] === $k),
+                fn ($c) => self::same($c['key'], $k),
+            ];
+            $pick = null;
+            foreach ($rules as $rule) {
+                foreach ($candidates as $i => $c) {
+                    if ($fits($c) && $rule($c)) {
+                        $pick = $i;
+                        break 2;
+                    }
+                }
+            }
+            if ($pick === null) {
+                continue;
+            }
+
+            $candidates[$pick]['used'] = true;
+            $twin = $candidates[$pick]['q'];
+            $q->update(['answer' => $twin->answer] + ($q->options ? [] : ['options' => $twin->options]));
+            $stats['answered']++;
+
+            if ($removeDuplicates) {
+                if (isset($inExams[$twin->id])) {
+                    $stats['kept']++;
+                } else {
+                    $twin->delete();
+                    $stats['removed']++;
+                }
+            }
+        }
+
+        return $stats;
+    }
+}

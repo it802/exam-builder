@@ -1,0 +1,14 @@
+# نسخة كاملة للريبو الـ Private: vendor و build و .env وقاعدة البيانات والرفعات متضمّنة عمداً
+/node_modules
+/public/hot
+/public/storage
+/storage/*.key
+/storage/pail
+/storage/logs/*.log
+/storage/app/mpdf-tmp
+/storage/framework/testing
+*.bak-*
+.phpunit.result.cache
+/.phpunit.cache
+Thumbs.db
+.DS_Store
